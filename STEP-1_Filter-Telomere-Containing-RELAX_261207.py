@@ -4,6 +4,15 @@
 ORIGINAL: December 7, 2026
 GOAL: Filter WGS dataset for all possible telomere containing reads
 - super relaxed to ensure we do not miss any telomere sequences, so will need more stringent filtering later
+PIPELINE (DEFAULT PARAMETERS):
+1. Looks at 200nt on start and end of read
+2. Uses regex to find all blocks that have 4 continous repeats (can be any variant, but must be same strand G/C), as long as 1 block found = telomere read
+3. It then uses regex to get a count of either G or C motif in all the blocks found (ex. prev found 10blocks of 4 repeats = checks all 40 motifs)
+4. If both head and tail got matched for "telomere" it gets labeled as "both". Whichever end has the most motifs (G/C), will determine strand (G or C). motif counts are from both ends
+5. If Head or tail, then label is based on the strand identified and motif count is only for that end of the read
+OUTPUT:
+1. FASTA    - telomere_candidates.fasta - all reads identified as containing at least 1 consecutive block of 4 repeats within 200bp of ends
+2. TSV      - telomere_stats.tsv        - read_id, strand, location, num_g_motif, num_c_motif, read_length
 """
 
 import argparse
