@@ -156,10 +156,22 @@ def cigar_ref_and_query_span(cigar_str: str) -> tuple[int, int, int]:
 # head-to-head, tail-to-tail, or same orientation between two arm alignments
 def classify_bam_split_geometry(arm1: str, strand1: str, arm2: str, strand2: str) -> str:
     """
-    Evaluates biological orientation of a 2-arm split read in T2T reference coordinates.
+    Evaluates biological orientation of a 2-segment split read in T2T reference coordinates:
+      - If arm1 == arm2 and strand1 != strand2:
+          * Head-to-head sister chromatid fusion (both ends point into the telomere):
+            ('q' on '+' -> 'q' on '-') OR ('p' on '-' -> 'p' on '+')
+          * Tail-to-tail foldback / inverted duplication (pointing away from telomere):
+            ('q' on '-' -> 'q' on '+') OR ('p' on '+' -> 'p' on '-')
+      - If arm1 != arm2:
+          * Inter-arm 'head_to_head_fusion', 'tail_to_tail', or 'same_orientation_translocation'
     """
     left_toward_tel = (arm1.endswith("q") and strand1 == "+") or (arm1.endswith("p") and strand1 == "-")
     right_away_tel = (arm2.endswith("p") and strand2 == "+") or (arm2.endswith("q") and strand2 == "-")
+
+    if arm1 == arm2:
+        if left_toward_tel and right_away_tel:
+            return "sister_chromatid_head_to_head_fusion"
+        return "sister_chromatid_tail_to_tail_foldback"
 
     if left_toward_tel and right_away_tel:
         return "head_to_head_fusion"
@@ -168,33 +180,75 @@ def classify_bam_split_geometry(arm1: str, strand1: str, arm2: str, strand2: str
     return "same_orientation_translocation"
 
 # converts 1-based SAM positions to 0-based coordinates, assign arm, and distance to each split alignment
-def parse_sa_tag(sa_tag: str, tel_bounds: dict[str, tuple[int, int]], kmer_window: int, subtel_window: int) -> list[dict]:
-    """Parses SAM SA:Z: entries into structured alignment segments with arm & zone."""
-    segments = []
-    for entry in sa_tag.rstrip(";").split(";"):
+def parse_sa_tag(sa_str: str, tel_bounds: dict, kmer_win: int, subtel_win: int) -> list[dict]:
+    segs = []
+    for entry in sa_str.rstrip(";").split(";"):
         if not entry:
             continue
-        rname, pos_s, strand, cigar, mapq_s, nm_s = entry.split(",")
-        if rname not in tel_bounds:
-            continue
-        start0 = int(pos_s) - 1
-        ref_len, qry_len, q_start = cigar_ref_and_query_span(cigar)
-        end0 = start0 + ref_len
-        arm, zone, dist_tel = classify_coord_zone(
-            rname, start0, end0, tel_bounds, kmer_window, subtel_window
-        )
-        segments.append({
-            "chrom": rname,
+        chrom, pos_s, strand, cigar, mapq_s, _ = entry.split(",")
+        ref_start = int(pos_s) - 1  # 0-based
+        q_start, q_end, ref_len = 0, 0, 0
+        leading_clip = True
+        for length_s, op in re.findall(r"(\d+)([MIDNSHP=X])", cigar):
+            length = int(length_s)
+            if op in ("S", "H"):
+                if leading_clip:
+                    q_start += length
+            elif op in ("M", "=", "X"):
+                leading_clip = False
+                q_end += length
+                ref_len += length
+            elif op == "I":
+                leading_clip = False
+                q_end += length
+            elif op in ("D", "N"):
+                leading_clip = False
+                ref_len += length
+        q_end += q_start
+        ref_end = ref_start + ref_len
+        arm, zone, dist_tel = classify_coord_zone(chrom, ref_start, ref_end, tel_bounds, kmer_win, subtel_win)
+        segs.append({
+            "chrom": chrom,
             "arm": arm,
             "zone": zone,
             "strand": strand,
             "q_start": q_start,
-            "q_end": q_start + qry_len,
+            "q_end": q_end,
+            "ref_start": ref_start,
+            "ref_end": ref_end,
             "mapq": int(mapq_s),
             "dist_tel": dist_tel,
         })
-    return segments
+    return segs
 
+def is_ont_hairpin(
+    s1: dict,
+    s2: dict,
+    max_ref_offset: int = 150,
+    min_query_gap: int = -1500,
+    max_query_gap: int = 500,
+) -> bool:
+    """
+    Returns True if s1 -> s2 is a technical ONT pass-through hairpin:
+      - Same chromosome arm, opposite strand
+      - Query transition is either an overlap across the palindromic turnaround (min_query_gap <= q_gap < 0)
+        or a small unaligned adapter gap (0 <= q_gap <= max_query_gap)
+      - Both alignments turn around within max_ref_offset bp of the same genomic coordinate
+    """
+    if s1["arm"] != s2["arm"] or s1["strand"] == s2["strand"]:
+        return False
+
+    query_gap = s2["q_start"] - s1["q_end"]
+    if not (min_query_gap <= query_gap <= max_query_gap):
+        return False
+
+    # Where s1 ends on the reference vs where s2 begins on the reference:
+    #   '+' strand runs ref_start -> ref_end (breakpoint is at ref_end)
+    #   '-' strand runs ref_end -> ref_start in 5'->3' read order (breakpoint is at ref_start)
+    bp1 = s1["ref_end"] if s1["strand"] == "+" else s1["ref_start"]
+    bp2 = s2["ref_start"] if s2["strand"] == "+" else s2["ref_end"]
+
+    return abs(bp1 - bp2) <= max_ref_offset
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -243,7 +297,8 @@ def main():
                         "mm2_arm": "UNMAPPED", "mm2_zone": "unmapped", "mapq": 0, "qcov": 0.0,
                         "as_diff": 0, "has_sa": False, "dist_tel": -1,
                         "split_arms": "NA", "split_zones": "NA", "split_strands": "NA",
-                        "split_mapqs": "NA", "mm2_split_geom": "NA", "any_subtel_split": False,
+                        "split_mapqs": "NA", "mm2_split_geom": "NA",
+                        "any_subtel_split": False, "is_hairpin": False,
                     }
                 continue
 
@@ -260,32 +315,44 @@ def main():
             split_mapqs = "NA"
             mm2_split_geom = "NA"
             any_subtel_split = False
+            is_hairpin = False
 
             if has_sa:
                 p_strand = "-" if aln.is_reverse else "+"
                 all_segs = [{
                     "chrom": chrom, "arm": arm_label, "zone": zone_label, "strand": p_strand,
                     "q_start": aln.query_alignment_start, "q_end": aln.query_alignment_end,
+                    "ref_start": aln.reference_start, "ref_end": aln.reference_end,
                     "mapq": aln.mapping_quality, "dist_tel": dist_tel,
                 }] + parse_sa_tag(aln.get_tag("SA"), tel_bounds, args.kmer_window, args.subtel_window)
 
+                # Ignore tiny <250 bp supplementary artifacts and order 5' -> 3' along the read
+                all_segs = [s for s in all_segs if (s["q_end"] - s["q_start"]) >= 250]
                 all_segs.sort(key=lambda s: s["q_start"])
-                distinct_arms = []
-                for s in all_segs:
-                    if not distinct_arms or distinct_arms[-1]["arm"] != s["arm"]:
-                        distinct_arms.append(s)
 
-                if len(distinct_arms) >= 2:
-                    # Retain split if at least one segment falls within --subtel-window (100 kb)
-                    if any(s["zone"] != "internal_gt_100kb" for s in distinct_arms):
+                # Collapse consecutive segments only when BOTH arm and strand are identical
+                distinct_blocks = []
+                for s in all_segs:
+                    if not distinct_blocks or (
+                        distinct_blocks[-1]["arm"] != s["arm"]
+                        or distinct_blocks[-1]["strand"] != s["strand"]
+                    ):
+                        distinct_blocks.append(s)
+
+                if len(distinct_blocks) >= 2:
+                    if any(s["zone"] != "internal_gt_100kb" for s in distinct_blocks):
                         any_subtel_split = True
-                        split_arms = "+".join(s["arm"] for s in distinct_arms)
-                        split_zones = "+".join(s["zone"] for s in distinct_arms)
-                        split_strands = "/".join(s["strand"] for s in distinct_arms)
-                        split_mapqs = "/".join(str(s["mapq"]) for s in distinct_arms)
-                        if len(distinct_arms) == 2:
-                            s1, s2 = distinct_arms[0], distinct_arms[1]
-                            if s1["zone"] != "internal_gt_100kb" and s2["zone"] != "internal_gt_100kb":
+                        split_arms = "+".join(s["arm"] for s in distinct_blocks)
+                        split_zones = "+".join(s["zone"] for s in distinct_blocks)
+                        split_strands = "|".join(s["strand"] for s in distinct_blocks)
+                        split_mapqs = "|".join(str(s["mapq"]) for s in distinct_blocks)
+
+                        if len(distinct_blocks) == 2:
+                            s1, s2 = distinct_blocks[0], distinct_blocks[1]
+                            if is_ont_hairpin(s1, s2):
+                                is_hairpin = True
+                                mm2_split_geom = "ont_pass_through_hairpin"
+                            elif s1["zone"] != "internal_gt_100kb" and s2["zone"] != "internal_gt_100kb":
                                 mm2_split_geom = classify_bam_split_geometry(
                                     s1["arm"], s1["strand"], s2["arm"], s2["strand"]
                                 )
@@ -317,6 +384,7 @@ def main():
                 "split_mapqs": split_mapqs,
                 "mm2_split_geom": mm2_split_geom,
                 "any_subtel_split": any_subtel_split,
+                "is_hairpin": is_hairpin,
             }
 
             if in_kmer and aln.query_sequence:
@@ -368,6 +436,7 @@ def main():
             k_sec_hits = k_row["Secondary_Hits"] if k_row else 0
             k_note = k_row.get("Note", "NA") if k_row else "NA"
 
+            # Case 1: Read only in k-mer calls (not in subtelomeric BAM)
             if k_row and not m_row:
                 verdict = "KMER_ONLY_not_in_bam_100kb"
                 row_vals = [
@@ -382,8 +451,11 @@ def main():
                     fwriter.writerow([tier] + row_vals)
                 continue
 
+            # Case 2: Read only in minimap2 BAM (0 k-mer hits)
             if m_row and not k_row:
-                if m_row["any_subtel_split"]:
+                if m_row["is_hairpin"]:
+                    verdict = "ONT_PASS_THROUGH_HAIRPIN"
+                elif m_row["any_subtel_split"]:
                     verdict = f"MM2_ONLY_split_{m_row['mm2_zone']}"
                 elif m_row["mm2_zone"] == "in_20kb_kmer_zone":
                     verdict = "MM2_ONLY_in_20kb_marker_gap"
@@ -398,18 +470,25 @@ def main():
                 ]
                 summary_counts[verdict] += 1
                 writer.writerow(row_vals)
-                if m_row["any_subtel_split"]:
+                if m_row["is_hairpin"]:
+                    tier = f"ONT_HAIRPIN_ARTIFACT:{m_row['mm2_zone']}"
+                    fusion_counts[tier] += 1
+                    fwriter.writerow([tier] + row_vals)
+                elif m_row["any_subtel_split"]:
                     tier = f"MM2_ONLY_{m_row['mm2_zone']}:{m_row['mm2_split_geom']}"
                     fusion_counts[tier] += 1
                     fwriter.writerow([tier] + row_vals)
                 continue
 
+            # Case 3: Read evaluated by both k-mers and minimap2
             m_arm = m_row["mm2_arm"]
             m_zone = m_row["mm2_zone"]
             mm2_trusted = (m_row["mapq"] >= args.min_mapq and m_row["qcov"] >= args.min_cov)
             is_kmer_multi = k_cls in multi_classes
 
-            if k_cls == "single_arm" and k_arm == m_arm and not m_row["any_subtel_split"]:
+            if m_row["is_hairpin"]:
+                verdict = "ONT_PASS_THROUGH_HAIRPIN"
+            elif k_cls == "single_arm" and k_arm == m_arm and not m_row["any_subtel_split"]:
                 if m_zone == "in_20kb_kmer_zone":
                     verdict = "CONCORDANT"
                 else:
@@ -442,7 +521,11 @@ def main():
             summary_counts[verdict] += 1
             writer.writerow(row_vals)
 
-            if is_kmer_multi or m_row["any_subtel_split"]:
+            if m_row["is_hairpin"]:
+                tier = f"ONT_HAIRPIN_ARTIFACT:{m_zone}"
+                fusion_counts[tier] += 1
+                fwriter.writerow([tier] + row_vals)
+            elif is_kmer_multi or m_row["any_subtel_split"]:
                 if is_kmer_multi and m_row["any_subtel_split"]:
                     tier = f"BOTH_AGREE_SPLIT:{m_row['mm2_split_geom']}"
                 elif is_kmer_multi:
@@ -491,7 +574,6 @@ def main():
     print("\n=== Fusion & Split Read Summary ===", file=sys.stderr)
     for t, cnt in fusion_counts.most_common():
         print(f"  {t:48s}: {cnt:,}", file=sys.stderr)
-
 
 if __name__ == "__main__":
     main()
